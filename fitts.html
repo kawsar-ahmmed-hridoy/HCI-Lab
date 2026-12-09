@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fitts's Law — Reciprocal Tapping Task</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; height: 100vh; overflow: hidden;
+    font-family: system-ui, sans-serif; background: #f4f4f5;
+    display: flex; flex-direction: column; align-items: center;
+    justify-content: center; user-select: none;
+  }
+  /* Feedback is BINARY: a red inset ring means the tap did not count,
+     nothing at all means it did. Never a flood fill -- a full-screen
+     colour change is a distracting stimulus that can contaminate the
+     next movement time. box-shadow rather than border, because a border
+     would shrink the content box and shift the targets mid-trial. */
+  #stage {
+    position: relative; width: 100%; height: 52vh;
+    box-shadow: inset 0 0 0 0 transparent;
+    transition: box-shadow .10s ease-out;          /* fades OUT only */
+  }
+  #stage.bad { box-shadow: inset 0 0 0 6px #dc2626; transition: none; }
+  .target {
+    position: absolute; top: 20%; height: 60%;
+    background: #93c5fd; border: 2px solid #1d4ed8; border-radius: 4px;
+  }
+  .target.active { background: #1d4ed8; }
+  #hud { font-size: 14px; color: #444; margin-bottom: 10px; }
+  #panel { text-align: center; max-width: 760px; }
+  button {
+    padding: 9px 18px; font-size: 15px; cursor: pointer;
+    border: 1px solid #1d4ed8; background: #fff; border-radius: 6px;
+  }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  input { padding: 6px; font-size: 14px; width: 140px; }
+  #log { font-size: 13px; color: #444; margin-top: 8px; min-height: 34px; }
+  #stats, #blocks { font-size: 13px; color: #666; margin-top: 4px; }
+  #note { font-size: 14px; font-weight: 600; height: 20px; margin-top: 6px;
+          color: #dc2626; }
+  #warn { color: #b91c1c; font-weight: bold; margin-top: 4px; }
+</style>
+</head>
+<body>
+
+<div id="hud">Fitts's Law — Reciprocal Tapping Task</div>
+<div id="stage"></div>
+
+<div id="panel">
+  <div>
+    <label>Participant ID: <input id="pid" value="P01"></label>
+    <label>Condition: <input id="dev" value="mouse"></label>
+  </div>
+  <p>
+    <button id="start">Start block</button>
+    <button id="save" disabled>Download CSV (all blocks)</button>
+    <button id="wipe" disabled>Clear data</button>
+  </p>
+  <div id="note"></div>
+  <div id="log">Enter participant ID and a condition label, then press Start block.</div>
+  <div id="stats"></div>
+  <div id="blocks"></div>
+  <div id="warn"></div>
+</div>
+
+<script>
+// ---- Experiment configuration -------------------------------------------
+const AMPLITUDES = [200, 400, 800];   // pixels
+const WIDTHS     = [20, 40, 80];      // pixels
+const TAPS_PER_CONDITION = 20;        // RECORDED trials per condition
+const WARMUP     = 2;                 // extra taps at the start, discarded
+const OUTLIER_FACTOR = 0.5;           // |dx| > 0.5*A is a slip, not a miss
+const REST_MS    = 800;               // pause between conditions
+const MIN_TAP_MS = 80;                // faster than this is a double-click artefact
+
+let conditions = [];
+for (const A of AMPLITUDES)
+  for (const W of WIDTHS)
+    conditions.push({ A, W });
+
+// ---- Elements ------------------------------------------------------------
+const stage  = document.getElementById('stage');
+const logEl  = document.getElementById('log');
+const statEl = document.getElementById('stats');
+const blkEl  = document.getElementById('blocks');
+const noteEl = document.getElementById('note');
+const warnEl = document.getElementById('warn');
+const pidEl  = document.getElementById('pid');
+const devEl  = document.getElementById('dev');
+const startB = document.getElementById('start');
+const saveB  = document.getElementById('save');
+const wipeB  = document.getElementById('wipe');
+
+// ---- State ---------------------------------------------------------------
+let condIndex = 0, tapCount = 0, lastTime = 0, lastX = 0;
+let activeSide = 0, postSlip = false, label = '';
+let blockRows = [];      // rows for the block in progress
+let allRows   = [];      // EVERY block collected in this browser session
+let blocksDone = [];     // {label, n} per completed block
+let running = false;     // a block is in progress
+let accepting = false;   // clicks are valid RIGHT NOW (false during rests)
+let hits = 0, attempts = 0, dropped = 0;          // whole block
+let cHits = 0, cAttempts = 0, cDropped = 0;       // current condition only
+
+const stageW = () => stage.getBoundingClientRect().width;
+
+// ---- Width guard ---------------------------------------------------------
+function widthOK() {
+  const needed = Math.max(...AMPLITUDES) + Math.max(...WIDTHS) + 60;
+  const have = Math.round(stageW());
+  if (have < needed) {
+    warnEl.textContent =
+      `Window too narrow: stage is ${have}px, ` +
+      `needs at least ${needed}px. Maximise (F11) and reload. ` +
+      `Do NOT resize during a session.`;
+    return false;
+  }
+  warnEl.textContent = '';
+  return true;
+}
+window.addEventListener('load', widthOK);
+
+// ---- Rendering -----------------------------------------------------------
+function drawTargets(A, W) {
+  stage.innerHTML = '';
+  // Round to whole pixels. If cx lands on a half pixel (odd window width, or
+  // display scaling) the painted bar and the hit box disagree by 0.5px, and
+  // the outermost covered pixel column scores as a miss. A and W are even, so
+  // an integer cx makes every edge exact.
+  const cx = Math.round(stageW() / 2);     // SAME basis as the click handler
+  [cx - A / 2, cx + A / 2].forEach((c, i) => {
+    const el = document.createElement('div');
+    el.className = 'target' + (i === activeSide ? ' active' : '');
+    el.style.width = W + 'px';
+    el.style.left  = (c - W / 2) + 'px';
+    stage.appendChild(el);
+  });
+}
+
+let flashTimer = null;
+// Called on EVERY tap, successful or not. Clearing first is the important
+// part: without it a ring from an earlier miss is still fading when the next
+// tap lands, and a correct tap looks like a failure.
+function showResult(good, note) {
+  clearTimeout(flashTimer);
+  stage.classList.remove('bad');
+  noteEl.textContent = '';
+  if (good) return;                        // success = no signal at all
+  void stage.offsetWidth;                  // restart the CSS transition
+  stage.classList.add('bad');
+  noteEl.textContent = note;
+  flashTimer = setTimeout(() => {
+    stage.classList.remove('bad');
+    noteEl.textContent = '';
+  }, 140);
+}
+
+function updateStats() {
+  const cTotal    = cAttempts + cDropped;
+  const cErr      = cAttempts ? 100 * (1 - cHits / cAttempts) : 0;
+  const discardPc = (attempts + dropped) ? 100 * dropped / (attempts + dropped) : 0;
+
+  // Error rate RISES with Index of Difficulty, so judge it per condition.
+  // A pooled rate across a W=80 and a W=20 condition means nothing.
+  let advice = '';
+  if (cAttempts >= 10 && cErr > 12) advice = 'slow down — missing too often here';
+  else if (cAttempts >= 10 && cErr < 1) advice = 'too cautious — they can go faster';
+
+  // A high discard rate is a DIFFERENT and more serious problem than missing.
+  let alarm = '';
+  if (cTotal >= 10 && discardPc > 25)
+    alarm = 'STOP — over a quarter of trials discarded. They are tapping the ' +
+            'wrong bar. Re-explain: always tap the DARK bar, then the other.';
+  else if (cTotal >= 10 && discardPc > 12)
+    alarm = 'high discard rate — watch for wrong-bar taps';
+
+  statEl.textContent =
+    `Condition ${condIndex + 1}/${conditions.length}  ·  usable ${cAttempts}` +
+    `  ·  misses ${cErr.toFixed(0)}%` +
+    (advice ? `  ·  ${advice}` : '') +
+    `      |      Block total: ${attempts} usable, ${dropped} discarded ` +
+    `(${discardPc.toFixed(0)}%)`;
+  warnEl.textContent = alarm;
+  updateBlocks();          // keep the row counter and Download button live
+}
+
+function updateBlocks() {
+  const total = allRows.length + blockRows.length;
+  blkEl.textContent = blocksDone.length
+    ? 'Collected: ' + blocksDone.map(b => `${b.label} (${b.n})`).join(', ') +
+      `  —  ${total} rows in memory`
+    : (total ? `${total} rows in memory` : 'No data collected yet.');
+  saveB.disabled = total === 0;
+  wipeB.disabled = total === 0;
+}
+
+// ---- Flow ----------------------------------------------------------------
+function nextCondition() {
+  if (condIndex >= conditions.length) { finish(); return; }
+  tapCount = 0; activeSide = 0; lastTime = 0; postSlip = false;
+  cHits = 0; cAttempts = 0; cDropped = 0;
+  const { A, W } = conditions[condIndex];
+  drawTargets(A, W);
+  accepting = true;                        // only NOW are clicks valid
+  logEl.textContent =
+    `Condition ${condIndex + 1} of ${conditions.length} ` +
+    `— A=${A}px, W=${W}px. Tap the dark bar, then the other. ` +
+    `As fast as you can, but try to hit.`;
+}
+
+function finish() {
+  running = false; accepting = false;
+  stage.innerHTML = '';
+  allRows = allRows.concat(blockRows);
+  blocksDone.push({ label, n: blockRows.length });
+  blockRows = [];
+  logEl.textContent =
+    `Block "${label}" complete. Change the Condition label and press ` +
+    `Start block for the next one, or download when all blocks are done.`;
+  updateBlocks();
+}
+
+// ---- The click handler ---------------------------------------------------
+// pointerdown covers mouse, trackpad, pen and touch in one path.
+stage.addEventListener('pointerdown', e => {
+  if (!running || !accepting) return;      // ignores taps during the rest gap
+  const cond = conditions[condIndex];
+  if (!cond) return;                       // never destructure undefined
+  const { A, W } = cond;
+
+  const rect   = stage.getBoundingClientRect();
+  const clickX = e.clientX - rect.left;
+  const cx     = Math.round(rect.width / 2);   // must match drawTargets exactly
+  const centre = activeSide === 0 ? cx - A / 2 : cx + A / 2;
+  const other  = activeSide === 0 ? cx + A / 2 : cx - A / 2;
+
+  const now = performance.now();
+  const dx  = clickX - centre;
+  const hit = Math.abs(dx) <= W / 2;              // a MISS is kept; see 2.4
+  const onWrongBar = Math.abs(clickX - other) <= W / 2;
+  const slip = Math.abs(dx) > OUTLIER_FACTOR * A; // a SLIP is discarded
+  const doubleTap = lastTime > 0 && (now - lastTime) < MIN_TAP_MS;
+
+  // Binary signal. The CSV still records WHY in the `reason` column, and the
+  // note under the stage names it for the experimenter, but the participant
+  // only ever sees "counted" or "did not count".
+  const good = hit && !doubleTap && !slip && !onWrongBar;
+  showResult(good,
+    doubleTap  ? 'double-click ignored'
+  : onWrongBar ? 'wrong bar — tap the DARK one'
+  : slip       ? 'too far from the target'
+  :              'missed the bar');
+
+  if (lastTime > 0 && tapCount >= WARMUP) {
+    const reason = doubleTap ? 'double_tap'
+                 : slip      ? 'slip'
+                 : postSlip  ? 'post_slip' : 'ok';
+    blockRows.push({
+      participant: pidEl.value.trim(),
+      condition_label: label,
+      condition: condIndex + 1,
+      trial: tapCount - WARMUP + 1,
+      A, W,
+      ID: Math.log2(A / W + 1).toFixed(4),
+      MT_ms: (now - lastTime).toFixed(1),
+      Ae_px: Math.abs(clickX - lastX).toFixed(1),
+      dx_px: dx.toFixed(1),
+      hit: hit ? 1 : 0,
+      outlier: reason === 'ok' ? 0 : 1,
+      reason
+    });
+    if (reason === 'ok') { attempts++; cAttempts++; if (hit) { hits++; cHits++; } }
+    else { dropped++; cDropped++; }
+    updateStats();
+  }
+
+  postSlip = slip || doubleTap;
+  lastTime = now;
+  lastX    = clickX;
+
+  tapCount++;
+  activeSide = 1 - activeSide;
+
+  if (tapCount >= TAPS_PER_CONDITION + WARMUP) {
+    accepting = false;                     // close the gate BEFORE the pause
+    stage.innerHTML = '';                  // and clear the bars so it is obvious
+    condIndex++;
+    logEl.textContent = 'Rest — next condition starting…';
+    setTimeout(nextCondition, REST_MS);
+  } else {
+    drawTargets(A, W);
+  }
+});
+
+// ---- Buttons -------------------------------------------------------------
+startB.onclick = () => {
+  if (running) return;
+  if (!widthOK()) return;
+  label = devEl.value.trim();
+  if (!label) { warnEl.textContent = 'Enter a condition label first.'; return; }
+  if (blocksDone.some(b => b.label === label) &&
+      !confirm(`A block labelled "${label}" is already recorded. Add another?`)) return;
+  warnEl.textContent = '';
+  // Re-shuffle so each block gets an independent condition order.
+  conditions = conditions.sort(() => Math.random() - 0.5);
+  blockRows = []; condIndex = 0; hits = 0; attempts = 0; dropped = 0;
+  postSlip = false; running = true;
+  cHits = 0; cAttempts = 0; cDropped = 0;
+  updateStats(); nextCondition();
+};
+
+saveB.onclick = () => {
+  const rows = allRows.concat(blockRows);
+  if (!rows.length) return;
+  const header = Object.keys(rows[0]).join(',');
+  const body = rows.map(r => Object.values(r).join(',')).join('\n');
+  const blob = new Blob([header + '\n' + body], { type: 'text/csv' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `fitts_${pidEl.value.trim() || 'P00'}_all.csv`;
+  a.click();
+};
+
+wipeB.onclick = () => {
+  if (!confirm('Delete every block collected in this session?')) return;
+  allRows = []; blockRows = []; blocksDone = [];
+  updateBlocks(); statEl.textContent = '';
+  logEl.textContent = 'Data cleared.';
+};
+
+// Guard against losing an un-downloaded session.
+window.addEventListener('beforeunload', e => {
+  if (allRows.length || blockRows.length) { e.preventDefault(); e.returnValue = ''; }
+});
+
+updateBlocks();
+</script>
+</body>
+</html>
